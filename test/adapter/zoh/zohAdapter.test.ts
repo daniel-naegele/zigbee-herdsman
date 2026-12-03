@@ -800,6 +800,121 @@ describe("Zigbee on Host", () => {
         );
     });
 
+    it("Adapter impl: InterPAN", async () => {
+        await adapter.start();
+
+        const setChannelSpy = vi.spyOn(adapter.driver, "setChannelInterPAN").mockResolvedValue();
+        const restoreChannelSpy = vi.spyOn(adapter.driver, "restoreChannelInterPAN").mockResolvedValue();
+        const sendInterPANSpy = vi.spyOn(adapter.driver, "sendInterPAN").mockResolvedValue();
+        const sendGroupcastSpy = vi.spyOn(adapter.driver, "sendGroupcast").mockResolvedValue(1);
+        const ieeeAddr = "0x0017880100aabbcc";
+        const scanRequest = Zcl.Frame.create(
+            Zcl.FrameType.SPECIFIC,
+            Zcl.Direction.CLIENT_TO_SERVER,
+            true,
+            undefined,
+            0,
+            "scanRequest",
+            "touchlink",
+            {transactionID: 1, zigbeeInformation: 4, touchlinkInformation: 18},
+            {},
+        );
+        const identifyRequest = Zcl.Frame.create(
+            Zcl.FrameType.SPECIFIC,
+            Zcl.Direction.CLIENT_TO_SERVER,
+            true,
+            undefined,
+            0,
+            "identifyRequest",
+            "touchlink",
+            {transactionID: 1, duration: 65535},
+            {},
+        );
+        const scanResponse = Buffer.from([0x19, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        const receiveScanResponse = (): void => {
+            adapter.onFrame(
+                undefined,
+                BigInt(ieeeAddr),
+                {
+                    frameControl: {
+                        frameType: 3 /* INTERPAN */,
+                        deliveryMode: 0 /* UNICAST */,
+                        ackFormat: false,
+                        security: false,
+                        ackRequest: false,
+                        extendedHeader: false,
+                    },
+                    profileId: ZSpec.TOUCHLINK_PROFILE_ID,
+                    clusterId: Zcl.Clusters.touchlink.ID,
+                },
+                scanResponse,
+                200,
+            );
+        };
+
+        await adapter.setChannelInterPAN(20);
+
+        expect(setChannelSpy).toHaveBeenCalledWith(20);
+        await expect(adapter.sendZclFrameToGroup(123, identifyRequest)).rejects.toThrow("[INTERPAN MODE] Cannot execute non-InterPAN commands.");
+        expect(sendGroupcastSpy).toHaveBeenCalledTimes(0);
+
+        sendInterPANSpy.mockImplementationOnce(async () => {
+            setTimeout(receiveScanResponse, 50);
+            return await Promise.resolve();
+        });
+
+        const p1 = adapter.sendZclFrameInterPANBroadcast(scanRequest, 500, false);
+
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(p1).resolves.toStrictEqual({
+            address: ieeeAddr,
+            clusterID: Zcl.Clusters.touchlink.ID,
+            data: scanResponse,
+            destinationEndpoint: ZSpec.HA_ENDPOINT,
+            endpoint: ZSpec.HA_ENDPOINT,
+            groupID: undefined,
+            header: Zcl.Header.fromBuffer(scanResponse),
+            linkquality: 200,
+            wasBroadcast: false,
+        });
+        expect(sendInterPANSpy).toHaveBeenLastCalledWith(scanRequest.toBuffer(), ZSpec.TOUCHLINK_PROFILE_ID, Zcl.Clusters.touchlink.ID, undefined);
+
+        const p2 = expect(adapter.sendZclFrameInterPANBroadcast(scanRequest, 500, false)).rejects.toThrow("Timeout after 500ms");
+
+        await vi.advanceTimersByTimeAsync(600);
+        await p2;
+
+        sendInterPANSpy.mockRejectedValueOnce(new Error("Failed to send"));
+
+        await expect(adapter.sendZclFrameInterPANBroadcast(scanRequest, 500, false)).rejects.toThrow("Failed to send");
+        // waiter removed
+        receiveScanResponse();
+
+        await expect(adapter.sendZclFrameInterPANBroadcast(scanRequest, 500, true)).resolves.toStrictEqual(undefined);
+        await expect(adapter.sendZclFrameInterPANBroadcast(identifyRequest, 500, false)).rejects.toThrow(
+            "Command 'identifyRequest' has no response, cannot wait for response",
+        );
+
+        await adapter.sendZclFrameInterPANToIeeeAddr(identifyRequest, ieeeAddr);
+
+        expect(sendInterPANSpy).toHaveBeenLastCalledWith(
+            identifyRequest.toBuffer(),
+            ZSpec.TOUCHLINK_PROFILE_ID,
+            Zcl.Clusters.touchlink.ID,
+            0x0017880100aabbccn,
+        );
+
+        await adapter.restoreChannelInterPAN();
+
+        expect(restoreChannelSpy).toHaveBeenCalledTimes(1);
+
+        const p3 = adapter.sendZclFrameToGroup(123, identifyRequest);
+
+        await vi.advanceTimersByTimeAsync(1000);
+        await expect(p3).resolves.toStrictEqual(undefined);
+        expect(sendGroupcastSpy).toHaveBeenCalledTimes(1);
+    });
+
     it("uses default stack config when JSON not present", () => {
         expect(adapter.stackConfig.tiSerialSkipBootloader).toStrictEqual(DEFAULT_STACK_CONFIG.tiSerialSkipBootloader);
         expect(adapter.stackConfig.eui64).toStrictEqual(DEFAULT_STACK_CONFIG.eui64);

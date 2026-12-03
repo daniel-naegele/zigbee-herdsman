@@ -553,43 +553,84 @@ export class ZoHAdapter extends Adapter {
 
     // #region InterPAN
 
-    /* v8 ignore start */
     public async setChannelInterPAN(channel: number): Promise<void> {
-        await Promise.reject(new Error(`not supported ${channel}`));
-    }
-    /* v8 ignore stop */
+        return await this.queue.execute<void>(async () => {
+            this.interpanLock = true;
 
-    /* v8 ignore start */
+            await this.driver.setChannelInterPAN(channel);
+        });
+    }
+
     public async sendZclFrameInterPANToIeeeAddr(zclFrame: Zcl.Frame, ieeeAddress: string): Promise<void> {
-        await Promise.reject(new Error(`not supported ${JSON.stringify(zclFrame)}, ${ieeeAddress}`));
-    }
-    /* v8 ignore stop */
+        return await this.queue.execute<void>(async () => {
+            logger.debug(() => `~~~> [ZCL TOUCHLINK to=${ieeeAddress} header=${JSON.stringify(zclFrame.header)}]`, NS);
 
-    /* v8 ignore start */
+            await this.driver.sendInterPAN(zclFrame.toBuffer(), ZSpec.TOUCHLINK_PROFILE_ID, zclFrame.cluster.ID, BigInt(ieeeAddress));
+        });
+    }
+
     public async sendZclFrameInterPANBroadcast(zclFrame: Zcl.Frame, timeout: number, disableResponse: false): Promise<ZclPayload>;
     public async sendZclFrameInterPANBroadcast(zclFrame: Zcl.Frame, timeout: number, disableResponse: true): Promise<undefined>;
     public async sendZclFrameInterPANBroadcast(zclFrame: Zcl.Frame, timeout: number, disableResponse: boolean): Promise<ZclPayload | undefined> {
-        return await Promise.reject(new Error(`not supported ${JSON.stringify(zclFrame)}, ${timeout}, ${disableResponse}`));
-    }
-    /* v8 ignore stop */
+        const command = zclFrame.command;
 
-    /* v8 ignore start */
-    public async restoreChannelInterPAN(): Promise<void> {
-        await Promise.reject(new Error("not supported"));
+        if (!disableResponse && command.response === undefined) {
+            throw new Error(`Command '${command.name}' has no response, cannot wait for response`);
+        }
+
+        return await this.queue.execute<ZclPayload | undefined>(async () => {
+            logger.debug(() => `~~~> [ZCL TOUCHLINK BROADCAST header=${JSON.stringify(zclFrame.header)}]`, NS);
+
+            // register before sending, response can be fast
+            const waiter =
+                !disableResponse && command.response !== undefined
+                    ? this.zclWaitress.waitFor(
+                          {
+                              address: undefined, // no sender known for broadcast
+                              frameType: zclFrame.header.frameControl.frameType,
+                              clusterId: zclFrame.cluster.ID,
+                              endpoint: ZSpec.HA_ENDPOINT, // inter-PAN has no endpoint, @see onFrame
+                              commandId: command.response,
+                              defaultRspCommandId: undefined,
+                              transactionSequenceNumber: undefined,
+                          },
+                          timeout,
+                      )
+                    : undefined;
+
+            try {
+                await this.driver.sendInterPAN(zclFrame.toBuffer(), ZSpec.TOUCHLINK_PROFILE_ID, zclFrame.cluster.ID, undefined);
+            } catch (error) {
+                if (waiter) {
+                    this.zclWaitress.remove(waiter.ID);
+                }
+
+                throw error;
+            }
+
+            if (waiter) {
+                return await waiter.start().promise;
+            }
+        });
     }
-    /* v8 ignore stop */
+
+    public async restoreChannelInterPAN(): Promise<void> {
+        return await this.queue.execute<void>(async () => {
+            await this.driver.restoreChannelInterPAN();
+
+            this.interpanLock = false;
+        });
+    }
 
     // #endregion
 
     // #region Implementation-Specific
 
-    /* v8 ignore start */
     private checkInterpanLock(): void {
         if (this.interpanLock) {
             throw new Error("[INTERPAN MODE] Cannot execute non-InterPAN commands.");
         }
     }
-    /* v8 ignore stop */
 
     /**
      * @param sender16 If undefined, sender64 is expected defined
@@ -633,6 +674,8 @@ export class ZoHAdapter extends Adapter {
         } else {
             logger.debug(() => `<~~~ APS[sender=${sender16}:${sender64} profileId=${apsHeader.profileId} clusterId=${apsHeader.clusterId}]`, NS);
 
+            // inter-PAN frames have no endpoints, use same arbitrary one as for waiting (not sent over-the-air)
+            const interPAN = apsHeader.frameControl.frameType === 3; /* INTERPAN */
             const payload: ZclPayload = {
                 // biome-ignore lint/style/noNonNullAssertion: ignored using `--suppress`
                 clusterID: apsHeader.clusterId!,
@@ -646,13 +689,13 @@ export class ZoHAdapter extends Adapter {
                           `0x${bigUInt64ToHexBE(sender64!)}`,
                 data: apsPayload,
                 // biome-ignore lint/style/noNonNullAssertion: ignored using `--suppress`
-                endpoint: apsHeader.sourceEndpoint!,
+                endpoint: interPAN ? ZSpec.HA_ENDPOINT : apsHeader.sourceEndpoint!,
                 linkquality: rssi, // TODO: convert RSSI to LQA
                 // biome-ignore lint/style/noNonNullAssertion: ignored using `--suppress`
                 groupID: apsHeader.group!,
                 wasBroadcast: apsHeader.frameControl.deliveryMode === 2 /* BCAST */,
                 // biome-ignore lint/style/noNonNullAssertion: ignored using `--suppress`
-                destinationEndpoint: apsHeader.destEndpoint!,
+                destinationEndpoint: interPAN ? ZSpec.HA_ENDPOINT : apsHeader.destEndpoint!,
             };
 
             if (payload.header !== undefined) {
